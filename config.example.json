@@ -1,0 +1,45 @@
+{
+  "translation": {
+    "model": "Helsinki-NLP/opus-mt-es-en",
+    "source_language": "es",
+    "target_language": "en",
+    "device": "auto",
+    "max_input_characters": 2000,
+    "num_beams": 1,
+    "use_cache": true,
+    "persistent_cache": false,
+    "cache_max_entries": 512
+  },
+  "hotkeys": {
+    "translate_selection": "F8",
+    "translate_clipboard": "Ctrl+Shift+F8",
+    "restore_original": "F7"
+  },
+  "behavior": {
+    "select_all_before_copy": true,
+    "replace_selected_text": true,
+    "preserve_original_clipboard": true,
+    "restore_clipboard_after_paste": false,
+    "copy_timeout_ms": 1500,
+    "selection_settle_ms": 60,
+    "paste_delay_ms": 30,
+    "start_minimized": false,
+    "minimize_to_tray": true,
+    "start_with_windows": false
+  },
+  "interface": {
+    "language": "es",
+    "show_notifications": true,
+    "show_translation_preview": false,
+    "show_timing": true
+  },
+  "logging": {
+    "level": "INFO",
+    "keep_days": 7,
+    "log_full_text_debug": false
+  },
+  "glossary": {
+    "enabled": true,
+    "path": "glossary.json"
+  }
+}
