@@ -3,9 +3,15 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 config.json
+config.marian-backup-*.json
+*.secrets.json
+.env
+.env.*
 cache/*.json
 logs/*.log
 logs/*.log.*
-models/
+build/
+dist/
+*.spec.local
 .idea/
 .vscode/

@@ -1,6 +1,12 @@
 from __future__ import annotations
 
-from src.cache_manager import CacheManager, build_cache_key, normalize_cache_text
+import json
+
+from src.cache_manager import (
+    CacheManager,
+    build_deepl_cache_key,
+    normalize_cache_text,
+)
 
 
 def test_normalize_cache_text():
@@ -8,22 +14,23 @@ def test_normalize_cache_text():
     assert normalize_cache_text("cafe\u0301") == "café"
 
 
-def test_cache_key_changes_with_model_and_options():
+def test_cache_key_contains_deepl_options():
     common = {
-        "source_language": "es",
-        "target_language": "en",
-        "generation_options": {"num_beams": 1},
+        "source_language": "ES",
+        "formality": "default",
+        "preserve_formatting": True,
+        "glossary_id": None,
     }
-    first = build_cache_key("hola", model="model-a", **common)
-    second = build_cache_key("hola", model="model-b", **common)
-    third = build_cache_key(
+    first = build_deepl_cache_key("hola", target_language="EN-US", **common)
+    normalized = build_deepl_cache_key("  hola  ", target_language="EN-US", **common)
+    british = build_deepl_cache_key("hola", target_language="EN-GB", **common)
+    glossary = build_deepl_cache_key(
         "hola",
-        model="model-a",
-        source_language="es",
-        target_language="en",
-        generation_options={"num_beams": 2},
+        target_language="EN-US",
+        **{**common, "glossary_id": "glossary-1"},
     )
-    assert len({first, second, third}) == 3
+    assert first == normalized
+    assert len({first, british, glossary}) == 3
 
 
 def test_lru_evicts_oldest_entry():
@@ -41,3 +48,13 @@ def test_persistent_cache_round_trip(tmp_path):
     CacheManager(max_entries=2, persistent_path=path).set("key", "value")
     restored = CacheManager(max_entries=2, persistent_path=path)
     assert restored.get("key") == "value"
+
+
+def test_old_marian_cache_format_is_invalidated(tmp_path):
+    path = tmp_path / "translations.json"
+    path.write_text(
+        json.dumps({"format_version": 1, "entries": [["old", "Marian result"]]}),
+        encoding="utf-8",
+    )
+    restored = CacheManager(max_entries=2, persistent_path=path)
+    assert restored.get("old") is None

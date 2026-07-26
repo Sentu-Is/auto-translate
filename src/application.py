@@ -7,19 +7,33 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QObject, QThreadPool
+from PySide6.QtCore import QObject, QThreadPool, QTimer
 from PySide6.QtWidgets import QApplication, QMessageBox, QSystemTrayIcon
 
 from src.cache_manager import CacheManager
 from src.clipboard_manager import ClipboardManager
 from src.config_manager import ConfigError, ConfigManager
-from src.glossary_manager import GlossaryError, GlossaryManager
+from src.credential_manager import CredentialInfo, CredentialManager
+from src.deepl_translation_service import DeepLTranslationService
 from src.hotkey_manager import HotkeyError, HotkeyManager
 from src.logging_setup import configure_logging
 from src.selection_workflow import SelectionWorkflow, WorkflowTimings
 from src.startup_manager import set_start_with_windows
-from src.translation_service import TranslationResult, TranslationService
-from src.translation_worker import ServiceWorker, model_load_worker, translation_worker
+from src.translation_contracts import (
+    ConnectionTestResult,
+    InvalidApiKeyError,
+    MissingApiKeyError,
+    QuotaExceededError,
+    TranslationResult,
+    UsageResult,
+)
+from src.translation_worker import (
+    ServiceWorker,
+    connection_test_worker,
+    service_initialize_worker,
+    translation_worker,
+    usage_worker,
+)
 from src.ui.main_window import MainWindow
 from src.ui.tray_controller import TrayController
 from src.windows_input import WindowsInput
@@ -50,31 +64,42 @@ class ApplicationController(QObject):
             config["logging"]["level"],
             config["logging"]["keep_days"],
         )
-        LOGGER.info("Inicio de Marian Selection Translator")
+        LOGGER.info("Inicio de Selection Translator con DeepL")
         self.thread_pool = QThreadPool.globalInstance()
         self._workers: set[ServiceWorker] = set()
-        self._model_loading = False
+        self._service_initializing = False
+        self._usage_refreshing = False
         self._shutting_down = False
+        self._connection_state = "Sin verificar"
+        self._last_latency_ms: float | None = None
+        self._last_usage: UsageResult | None = None
+        self._translation_enabled = True
+        self._quota_blocked = False
+        self._last_warned_usage_status = "normal"
 
         self.clipboard = ClipboardManager()
         self.windows_input = WindowsInput()
+        self.credentials = CredentialManager()
         self.cache: CacheManager
-        self.glossary: GlossaryManager
-        self.service: TranslationService
+        self.service: DeepLTranslationService
         self.workflow: SelectionWorkflow
         self._build_translation_components(config)
 
         self.window = MainWindow(self.paths)
         self.window.settings_page.load_config(config)
+        self.window.credentials_page.update_credential(self.credentials.get_info())
         self.window.minimize_to_tray = config["behavior"]["minimize_to_tray"]
         self.tray = TrayController()
         self.hotkeys = HotkeyManager()
+        self.usage_timer = QTimer(self)
+        self.usage_timer.timeout.connect(self._usage_timer_tick)
+        self._configure_usage_timer()
 
         self._connect_ui()
         self.tray.show()
         self._register_hotkeys(config)
-        self._update_status("Cargando…")
-        self._load_model()
+        self._update_status()
+        self._initialize_service()
 
     def _build_translation_components(self, config: dict[str, Any]) -> None:
         translation = config["translation"]
@@ -87,20 +112,10 @@ class ApplicationController(QObject):
             max_entries=translation["cache_max_entries"],
             persistent_path=persistent_path,
         )
-        glossary_config = config.get("glossary", {})
-        glossary_path = Path(glossary_config.get("path", "glossary.json"))
-        if not glossary_path.is_absolute():
-            glossary_path = self.root / glossary_path
-        self.glossary = GlossaryManager(
-            glossary_path, bool(glossary_config.get("enabled", True))
-        )
-        try:
-            self.glossary.load()
-        except GlossaryError:
-            LOGGER.exception("El glosario se desactivó por un error de carga")
-            self.glossary.enabled = False
-        self.service = TranslationService(
-            config, cache=self.cache, glossary=self.glossary
+        self.service = DeepLTranslationService(
+            config,
+            self.credentials,
+            cache=self.cache,
         )
         self.workflow = SelectionWorkflow(
             self.service,
@@ -116,64 +131,89 @@ class ApplicationController(QObject):
         settings = self.window.settings_page
         settings.save_requested.connect(self.save_settings)
         settings.restore_defaults_requested.connect(self.restore_defaults)
+        credentials = self.window.credentials_page
+        credentials.save_key_requested.connect(self.save_api_key)
+        credentials.replace_key_requested.connect(self.save_api_key)
+        credentials.delete_key_requested.connect(self.delete_api_key)
+        credentials.test_connection_requested.connect(self.test_connection)
+        credentials.refresh_usage_requested.connect(self.refresh_usage)
+
         self.tray.open_requested.connect(self.show_window)
         self.tray.toggle_hotkeys_requested.connect(self.toggle_hotkeys)
         self.tray.reload_requested.connect(self.reload_configuration)
         self.tray.status_requested.connect(self.window.show_status_page)
+        self.tray.credentials_requested.connect(self.window.show_credentials_page)
+        self.tray.connection_test_requested.connect(self.test_connection)
+        self.tray.usage_refresh_requested.connect(self.refresh_usage)
         self.tray.quit_requested.connect(self.shutdown)
         self.hotkeys.activated.connect(self._hotkey_activated)
         self.window.hidden_to_tray.connect(
             lambda: self._notify(
                 "Aplicación en segundo plano",
-                "Los hotkeys continúan activos desde la bandeja.",
+                "F8 y F7 continúan disponibles desde la bandeja.",
             )
         )
         self.window.full_close_requested.connect(self.shutdown)
 
     def start(self, force_minimized: bool = False) -> None:
-        if force_minimized or self.config["behavior"]["start_minimized"]:
+        info = self.credentials.get_info()
+        if not info.available:
+            self.window.show_credentials_page()
+        elif force_minimized or self.config["behavior"]["start_minimized"]:
             self.window.hide()
         else:
             self.window.show()
 
-    def _load_model(self) -> None:
-        self._model_loading = True
-        self._update_status("Cargando…")
-        worker = model_load_worker(self.service)
-        worker.signals.succeeded.connect(self._model_loaded)
-        worker.signals.failed.connect(self._model_failed)
-        worker.signals.finished.connect(self._model_load_finished)
+    def _initialize_service(self) -> None:
+        if not self.credentials.get_info().available:
+            self._connection_state = "Sin API key"
+            self.window.credentials_page.set_connection_error(
+                "Guarda una API key para habilitar DeepL."
+            )
+            self._update_status()
+            return
+        self._service_initializing = True
+        worker = service_initialize_worker(self.service)
+        worker.signals.succeeded.connect(self._service_initialized)
+        worker.signals.failed_exception.connect(self._service_initialization_failed)
+        worker.signals.finished.connect(self._service_initialization_finished)
         self._submit(worker)
 
-    def _model_loaded(self, _result: object) -> None:
-        self._update_status("Listo")
-        self._notify(
-            "Modelo listo",
-            f"{self.service.model_name} cargado en {self.service.device}.",
-        )
+    def _service_initialized(self, _result: object) -> None:
+        self._connection_state = "Sin verificar"
+        self.tray.set_deepl_status(self._connection_state)
+        self._update_status()
+        if self.config["deepl"]["check_usage_on_startup"]:
+            self.test_connection()
 
-    def _model_failed(self, message: str) -> None:
-        self._update_status("Error")
-        self._notify("Error al cargar el modelo", message, error=True)
-        self.window.translator_page.show_error(message)
+    def _service_initialization_failed(self, error: Exception) -> None:
+        self._connection_state = "Error"
+        message = _safe_error(error)
+        self.window.credentials_page.set_connection_error(message)
+        if isinstance(error, (MissingApiKeyError, InvalidApiKeyError)):
+            self.window.show_credentials_page()
+        self._update_status()
 
-    def _model_load_finished(self) -> None:
-        self._model_loading = False
+    def _service_initialization_finished(self) -> None:
+        self._service_initializing = False
 
     def translate_manual(self, text: str) -> None:
-        if not self.service.is_ready:
-            self.window.translator_page.show_error("El modelo todavía no está listo.")
+        if not self._translation_allowed():
+            self.window.translator_page.show_error(
+                "La traducción está desactivada o la cuota está agotada."
+            )
             return
         worker = translation_worker(self.service, text)
         worker.signals.succeeded.connect(self._manual_translation_ready)
-        worker.signals.failed.connect(self.window.translator_page.show_error)
+        worker.signals.failed_exception.connect(
+            lambda error: self._handle_operation_error(error, manual_translation=True)
+        )
         self._submit(worker)
 
     def _manual_translation_ready(self, value: object) -> None:
-        result = value
-        if isinstance(result, TranslationResult):
-            self.window.translator_page.show_result(result)
-            self._update_status("Listo")
+        if isinstance(value, TranslationResult):
+            self.window.translator_page.show_result(value)
+            self._translation_completed(value)
 
     def copy_translation(self, text: str) -> None:
         try:
@@ -183,10 +223,14 @@ class ApplicationController(QObject):
             self._notify("Error de portapapeles", _safe_error(exc), error=True)
 
     def _hotkey_activated(self, name: str) -> None:
-        if not self.service.is_ready:
+        if name != "restore_original" and not self._translation_allowed():
             self._notify(
-                "Modelo no disponible",
-                "Espera a que termine la carga del modelo.",
+                "Traducción no disponible",
+                (
+                    "La cuota está agotada; actualiza el uso."
+                    if self._quota_blocked
+                    else "Activa la traducción y configura una API key."
+                ),
                 error=True,
             )
             return
@@ -204,26 +248,197 @@ class ApplicationController(QObject):
                 operation_name, result
             )
         )
-        worker.signals.failed.connect(
-            lambda message: self._notify("Operación cancelada", message, error=True)
+        worker.signals.failed_exception.connect(
+            lambda error: self._handle_operation_error(error)
         )
         self._submit(worker)
 
     def _workflow_succeeded(self, name: str, result: object) -> None:
         if isinstance(result, WorkflowTimings):
-            cache_text = " (caché)" if result.cache_hit else ""
+            cache_text = "Caché DeepL" if result.cache_hit else "DeepL API"
             self._notify(
                 "Texto traducido",
-                f"Inferencia: {result.inference_ms:.1f} ms{cache_text}",
+                f"{cache_text} · {result.inference_ms:.1f} ms",
             )
+            self._sync_estimated_usage()
         elif isinstance(result, TranslationResult):
             self._notify(
                 "Portapapeles traducido",
                 f"Completado en {result.elapsed_ms:.1f} ms.",
             )
+            self._translation_completed(result)
         elif name == "restore_original":
-            self._notify("Texto restaurado", "Se recuperó el último original.")
-        self._update_status("Listo")
+            self._notify(
+                "Texto restaurado",
+                "Se recuperó el original sin consumir cuota.",
+            )
+        self._update_status()
+
+    def _translation_completed(self, result: TranslationResult) -> None:
+        self._last_latency_ms = result.elapsed_ms
+        self._connection_state = (
+            self._connection_state if result.from_cache else "Conectada"
+        )
+        self._sync_estimated_usage()
+        self._update_status()
+
+    def _handle_operation_error(
+        self, error: Exception, *, manual_translation: bool = False
+    ) -> None:
+        message = _safe_error(error)
+        if isinstance(error, (MissingApiKeyError, InvalidApiKeyError)):
+            self._connection_state = "Sin API key"
+            self.window.credentials_page.set_connection_error(message)
+            self.window.show_credentials_page()
+        elif isinstance(error, QuotaExceededError):
+            self._quota_blocked = True
+            self._connection_state = "Cuota agotada"
+        if manual_translation:
+            self.window.translator_page.show_error(message)
+        self._notify("Operación cancelada", message, error=True)
+        self._update_status()
+
+    def save_api_key(self, api_key: str) -> None:
+        worker = ServiceWorker(lambda: self.credentials.save_api_key(api_key))
+        worker.signals.succeeded.connect(self._api_key_saved)
+        worker.signals.failed_exception.connect(
+            lambda error: self.window.credentials_page.show_message(
+                _safe_error(error), error=True
+            )
+        )
+        self._submit(worker)
+
+    def _api_key_saved(self, value: object) -> None:
+        if not isinstance(value, CredentialInfo):
+            return
+        self.window.credentials_page.update_credential(self.credentials.get_info())
+        self.window.credentials_page.show_message(
+            "Clave guardada en Credential Manager. Comprobando conexión…"
+        )
+        self._reset_service()
+        self._initialize_service()
+
+    def delete_api_key(self) -> None:
+        worker = ServiceWorker(self.credentials.delete_stored_api_key)
+        worker.signals.succeeded.connect(self._api_key_deleted)
+        worker.signals.failed_exception.connect(
+            lambda error: self.window.credentials_page.show_message(
+                _safe_error(error), error=True
+            )
+        )
+        self._submit(worker)
+
+    def _api_key_deleted(self, _result: object) -> None:
+        self.service.close()
+        info = self.credentials.get_info()
+        self.window.credentials_page.update_credential(info)
+        self._connection_state = "Sin verificar" if info.available else "Sin API key"
+        self.window.credentials_page.show_message(
+            "La clave guardada fue eliminada."
+            if not info.available
+            else "Se eliminó la clave guardada; DEEPL_API_KEY sigue activa."
+        )
+        self._update_status()
+
+    def test_connection(self) -> None:
+        if not self.credentials.get_info().available:
+            self.window.show_credentials_page()
+            self.window.credentials_page.set_connection_error(
+                "No hay una API key disponible."
+            )
+            return
+        worker = connection_test_worker(self.service)
+        worker.signals.succeeded.connect(self._connection_test_ready)
+        worker.signals.failed_exception.connect(self._connection_test_failed)
+        self._submit(worker)
+
+    def _connection_test_ready(self, value: object) -> None:
+        if not isinstance(value, ConnectionTestResult):
+            return
+        self._connection_state = "Conectada"
+        self._last_latency_ms = value.latency_ms
+        self.window.credentials_page.update_connection(value)
+        self.tray.set_deepl_status("conectada")
+        usage = self.service.estimated_usage()
+        if usage is not None:
+            self._apply_usage(usage)
+        self._update_status()
+
+    def _connection_test_failed(self, error: Exception) -> None:
+        self._connection_state = "Error"
+        self.window.credentials_page.set_connection_error(_safe_error(error))
+        self._handle_operation_error(error)
+
+    def refresh_usage(self) -> None:
+        if self._usage_refreshing:
+            return
+        if not self.credentials.get_info().available:
+            self.window.show_credentials_page()
+            return
+        self._usage_refreshing = True
+        worker = usage_worker(self.service)
+        worker.signals.succeeded.connect(self._usage_ready)
+        worker.signals.failed_exception.connect(self._usage_failed)
+        worker.signals.finished.connect(self._usage_finished)
+        self._submit(worker)
+
+    def _usage_ready(self, value: object) -> None:
+        if isinstance(value, UsageResult):
+            self._apply_usage(value)
+
+    def _usage_failed(self, error: Exception) -> None:
+        self.window.credentials_page.show_message(_safe_error(error), error=True)
+        if isinstance(error, QuotaExceededError):
+            self._quota_blocked = True
+        self._update_status()
+
+    def _usage_finished(self) -> None:
+        self._usage_refreshing = False
+
+    def _apply_usage(self, usage: UsageResult) -> None:
+        self._last_usage = usage
+        self.window.credentials_page.update_usage(usage)
+        self._quota_blocked = (
+            usage.percent_used is not None and usage.percent_used >= 100
+        )
+        if usage.percent_used is None:
+            tray_text = f"{usage.characters_used:,} caracteres"
+        else:
+            suffix = " estimado" if not usage.confirmed else ""
+            tray_text = f"{usage.percent_used:.1f}%{suffix}"
+        self.tray.set_usage_status(tray_text)
+        self._warn_about_usage(usage)
+        self._update_status()
+
+    def _sync_estimated_usage(self) -> None:
+        usage = self.service.estimated_usage()
+        if usage is not None:
+            self._apply_usage(usage)
+
+    def _warn_about_usage(self, usage: UsageResult) -> None:
+        if not self.config["deepl"]["show_usage_warnings"]:
+            return
+        if usage.status == "normal" or usage.status == self._last_warned_usage_status:
+            return
+        self._last_warned_usage_status = usage.status
+        self._notify(
+            "Uso de DeepL",
+            (
+                "La cuota alcanzó el nivel crítico."
+                if usage.status == "critical"
+                else "La cuota superó el umbral de advertencia."
+            ),
+            error=usage.status == "critical",
+        )
+
+    def _usage_timer_tick(self) -> None:
+        if self.service.is_ready and not self._usage_refreshing:
+            self.refresh_usage()
+
+    def _configure_usage_timer(self) -> None:
+        interval_minutes = self.config["deepl"]["usage_refresh_minutes"]
+        self.usage_timer.setInterval(interval_minutes * 60 * 1000)
+        self.usage_timer.start()
 
     def save_settings(self, new_config: dict[str, Any]) -> None:
         try:
@@ -237,8 +452,8 @@ class ApplicationController(QObject):
         answer = QMessageBox.question(
             self.window,
             "Restaurar configuración",
-            "¿Quieres reemplazar la configuración actual por los valores "
-            "predeterminados?",
+            "¿Quieres reemplazar la configuración por los valores predeterminados? "
+            "La API key no se modificará.",
         )
         if answer != QMessageBox.StandardButton.Yes:
             return
@@ -248,7 +463,6 @@ class ApplicationController(QObject):
         except Exception as exc:  # noqa: BLE001 - configuration UI boundary.
             self.window.settings_page.show_message(_safe_error(exc), error=True)
         else:
-            self.window.settings_page.load_config(defaults)
             self.window.settings_page.show_message(
                 "Se restauraron los valores predeterminados."
             )
@@ -264,23 +478,17 @@ class ApplicationController(QObject):
                 error=True,
             )
         else:
-            self.window.settings_page.load_config(loaded)
             self._notify("Configuración recargada", "Los cambios están activos.")
 
     def _apply_config(self, new_config: dict[str, Any], *, persist: bool) -> None:
         self.config_manager.validate(new_config)
-        if self._model_loading:
-            raise ConfigError(
-                "Espera a que termine la carga del modelo antes de aplicar cambios"
-            )
+        if self._service_initializing:
+            raise ConfigError("Espera a que termine la inicialización de DeepL")
         old_config = self.config
         try:
             self._register_hotkeys(new_config)
         except Exception:
-            try:
-                self._register_hotkeys(old_config)
-            except Exception:
-                LOGGER.exception("No se pudieron recuperar los hotkeys anteriores")
+            self._register_hotkeys(old_config)
             raise
         if persist:
             try:
@@ -288,39 +496,41 @@ class ApplicationController(QObject):
             except Exception:
                 self._register_hotkeys(old_config)
                 raise
-
-        translation_changed = new_config["translation"] != old_config[
-            "translation"
-        ] or new_config.get("glossary") != old_config.get("glossary")
+        service_changed = (
+            new_config["translation"] != old_config["translation"]
+            or new_config["deepl"] != old_config["deepl"]
+        )
         self.config = new_config
         self.window.minimize_to_tray = new_config["behavior"]["minimize_to_tray"]
-        try:
-            set_start_with_windows(
-                new_config["behavior"]["start_with_windows"],
-                self.root / "app.py",
-            )
-        except OSError as exc:
-            LOGGER.exception("No se pudo actualizar el inicio con Windows")
-            raise ConfigError(f"No se pudo actualizar el inicio con Windows: {exc}")
-
-        if translation_changed:
+        set_start_with_windows(
+            new_config["behavior"]["start_with_windows"], self.root / "app.py"
+        )
+        if service_changed:
             if self.workflow.busy:
                 raise ConfigError(
                     "Hay una traducción activa; vuelve a intentar en unos segundos"
                 )
-            self.service.close()
-            self._build_translation_components(new_config)
-            self._load_model()
+            self._reset_service()
+            self._initialize_service()
         else:
             self.workflow.behavior = new_config["behavior"]
         self.window.settings_page.load_config(new_config)
-        self._update_status("Listo" if self.service.is_ready else "Cargando…")
+        self._configure_usage_timer()
+        self._update_status()
+
+    def _reset_service(self) -> None:
+        self.workflow.cancel_pending()
+        self.service.close()
+        self._build_translation_components(self.config)
+        self._quota_blocked = False
+        self._last_usage = None
 
     def _register_hotkeys(self, config: dict[str, Any]) -> None:
         self.hotkeys.register(config["hotkeys"])
         self.tray.hotkeys_action.blockSignals(True)
         self.tray.hotkeys_action.setChecked(True)
         self.tray.hotkeys_action.blockSignals(False)
+        self._translation_enabled = True
 
     def toggle_hotkeys(self, enabled: bool) -> None:
         try:
@@ -330,7 +540,16 @@ class ApplicationController(QObject):
             self.tray.hotkeys_action.setChecked(False)
             self.tray.hotkeys_action.blockSignals(False)
             self._notify("Error de hotkey", str(exc), error=True)
-        self._update_status("Listo" if self.service.is_ready else "Cargando…")
+            enabled = False
+        self._translation_enabled = enabled
+        self._update_status()
+
+    def _translation_allowed(self) -> bool:
+        return (
+            self._translation_enabled
+            and not self._quota_blocked
+            and self.credentials.get_info().available
+        )
 
     def show_window(self) -> None:
         self.window.showNormal()
@@ -346,21 +565,34 @@ class ApplicationController(QObject):
         worker.signals.finished.connect(release)
         self.thread_pool.start(worker)
 
-    def _update_status(self, model_status: str) -> None:
+    def _update_status(self) -> None:
         timings = self.workflow.last_timings
-        cuda = self.service.cuda_available
+        checked = self.service.connection_checked_at
+        info = self.credentials.get_info()
         self.window.status_page.update_status(
             {
-                "model_status": model_status,
-                "model": self.service.model_name,
-                "device": self.service.device or "—",
-                "cuda": "Sí" if cuda else ("No" if cuda is False else "Comprobando…"),
+                "provider": "DeepL",
+                "connection": self._connection_state,
+                "plan": self.service.plan_hint or info.plan_hint,
+                "source_language": self.service.source_language,
+                "target_language": self.service.target_language,
+                "last_latency": (
+                    f"{self._last_latency_ms:.1f} ms"
+                    if self._last_latency_ms is not None
+                    else "—"
+                ),
+                "connection_checked": (
+                    checked.astimezone().strftime("%Y-%m-%d %H:%M:%S")
+                    if checked is not None
+                    else "—"
+                ),
                 "hotkeys": "Activos" if self.hotkeys.enabled else "Desactivados",
                 "copy_ms": f"{timings.copy_ms:.1f} ms",
                 "inference_ms": f"{timings.inference_ms:.1f} ms",
                 "paste_ms": f"{timings.paste_ms:.1f} ms",
             }
         )
+        self.tray.set_deepl_status(self._connection_state.lower())
 
     def _notify(self, title: str, message: str, error: bool = False) -> None:
         if self.config["interface"]["show_notifications"]:
@@ -373,6 +605,8 @@ class ApplicationController(QObject):
             return
         self._shutting_down = True
         LOGGER.info("Cierre solicitado")
+        self.workflow.cancel_pending()
+        self.usage_timer.stop()
         self.hotkeys.close()
         self.tray.hide()
         self.window.allow_close = True
@@ -382,20 +616,21 @@ class ApplicationController(QObject):
             self.service.close()
         else:
             LOGGER.warning(
-                "Hay una tarea en curso; los recursos se liberarán al terminar"
+                "Hay una solicitud en curso; no se realizará ningún pegado al terminar"
             )
         LOGGER.info("Aplicación cerrada")
         self.qt_app.quit()
 
 
 def run(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Marian Selection Translator")
+    parser = argparse.ArgumentParser(description="Selection Translator con DeepL")
     parser.add_argument("--minimized", action="store_true")
+    parser.add_argument("--smoke-test", action="store_true", help=argparse.SUPPRESS)
     arguments = parser.parse_args(argv)
-    root = Path(__file__).resolve().parent.parent
+    root = _application_root()
     config_manager = ConfigManager(root / "config.json", root / "config.example.json")
     qt_app = QApplication(sys.argv[:1])
-    qt_app.setApplicationName("Marian Selection Translator")
+    qt_app.setApplicationName("Selection Translator — DeepL")
     qt_app.setQuitOnLastWindowClosed(False)
 
     try:
@@ -416,15 +651,20 @@ def run(argv: list[str] | None = None) -> int:
     try:
         controller = ApplicationController(qt_app, root, config_manager, config)
     except Exception as exc:  # noqa: BLE001 - startup shows a safe dialog.
-        QMessageBox.critical(
-            None,
-            "No se pudo iniciar",
-            _safe_error(exc),
-        )
+        QMessageBox.critical(None, "No se pudo iniciar", _safe_error(exc))
         return 1
     qt_app.aboutToQuit.connect(controller.shutdown)
     controller.start(force_minimized=arguments.minimized)
+    if arguments.smoke_test:
+        QTimer.singleShot(750, controller.shutdown)
     return qt_app.exec()
+
+
+def _application_root() -> Path:
+    """Return the writable application directory in source and frozen builds."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent.parent
 
 
 def _safe_error(error: Exception) -> str:

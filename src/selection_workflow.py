@@ -7,7 +7,10 @@ from dataclasses import dataclass
 from typing import Any
 
 from src.clipboard_manager import ClipboardManager, ClipboardSnapshot
-from src.translation_service import TranslationResult, TranslationService
+from src.translation_contracts import (
+    TranslationResult,
+    TranslationServiceProtocol,
+)
 from src.windows_input import WindowsInput, wait_ms
 
 LOGGER = logging.getLogger(__name__)
@@ -33,6 +36,14 @@ class RestoreWindowMismatchError(SelectionWorkflowError):
     pass
 
 
+class RestoreContentMismatchError(SelectionWorkflowError):
+    pass
+
+
+class OperationCancelledError(SelectionWorkflowError):
+    pass
+
+
 @dataclass(frozen=True)
 class ReplacementRecord:
     original: str
@@ -55,7 +66,7 @@ class SelectionWorkflow:
 
     def __init__(
         self,
-        service: TranslationService,
+        service: TranslationServiceProtocol,
         clipboard: ClipboardManager,
         windows_input: WindowsInput,
         behavior_config: dict[str, Any],
@@ -67,22 +78,25 @@ class SelectionWorkflow:
         self.last_replacement: ReplacementRecord | None = None
         self.last_timings = WorkflowTimings(0.0, 0.0, 0.0, False)
         self._operation_lock = threading.Lock()
+        self._cancel_event = threading.Event()
 
     @property
     def busy(self) -> bool:
         return self._operation_lock.locked()
 
+    def cancel_pending(self) -> None:
+        self._cancel_event.set()
+
     def translate_selection(self) -> WorkflowTimings:
         if not self._operation_lock.acquire(blocking=False):
             raise WorkflowBusyError("Ya hay una traducción en curso")
         try:
+            self._cancel_event.clear()
             return self._translate_selection_locked()
         finally:
             self._operation_lock.release()
 
     def _translate_selection_locked(self) -> WorkflowTimings:
-        if not self.service.is_ready:
-            raise SelectionWorkflowError("El modelo todavía no está listo")
         if self.windows_input.is_password_field():
             raise PasswordFieldError(
                 "La traducción se canceló porque el campo parece ser una contraseña"
@@ -122,7 +136,18 @@ class SelectionWorkflow:
                 "No apareció texto nuevo en el portapapeles; verifica la selección"
             )
 
-        result = self.service.translate(original)
+        try:
+            result = self.service.translate(original)
+        except Exception:
+            if snapshot is not None:
+                self.clipboard.restore(snapshot)
+            raise
+        if self._cancel_event.is_set():
+            if snapshot is not None:
+                self.clipboard.restore(snapshot)
+            raise OperationCancelledError(
+                "La aplicación se está cerrando; no se reemplazó el texto"
+            )
         paste_started = time.perf_counter()
         self.clipboard.set_text(result.text)
         if self.behavior["replace_selected_text"]:
@@ -160,8 +185,6 @@ class SelectionWorkflow:
         if not self._operation_lock.acquire(blocking=False):
             raise WorkflowBusyError("Ya hay una traducción en curso")
         try:
-            if not self.service.is_ready:
-                raise SelectionWorkflowError("El modelo todavía no está listo")
             text = self.clipboard.get_text()
             if not text or not text.strip():
                 raise SelectionWorkflowError("El portapapeles no contiene texto")
@@ -194,6 +217,21 @@ class SelectionWorkflow:
                 else None
             )
             self.windows_input.select_all()
+            wait_ms(self.behavior.get("selection_settle_ms", 60))
+            sequence = self.clipboard.sequence_number()
+            self.windows_input.copy()
+            current_text = self.clipboard.wait_for_text_change(
+                sequence, self.behavior["copy_timeout_ms"]
+            )
+            if (
+                current_text is None
+                or current_text.strip() != record.translation.strip()
+            ):
+                if current_snapshot is not None:
+                    self.clipboard.restore(current_snapshot)
+                raise RestoreContentMismatchError(
+                    "El contenido actual ya no coincide con la última traducción"
+                )
             self.clipboard.set_text(record.original)
             self.windows_input.paste()
             wait_ms(self.behavior["paste_delay_ms"])

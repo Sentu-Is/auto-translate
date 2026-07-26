@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from src.translation_service import TranslationResult
+from src.translation_contracts import TranslationResult
 
 
 class TranslatorPage(QWidget):
@@ -31,11 +31,13 @@ class TranslatorPage(QWidget):
         self.translate_button = QPushButton("Traducir")
         self.copy_button = QPushButton("Copiar traducción")
         self.test_replace_button = QPushButton("Probar reemplazo aquí")
+        self.comparison_button = QPushButton("Cargar frase de comparación")
         self.copy_button.setEnabled(False)
         self.test_replace_button.setEnabled(False)
 
         self.timing_label = QLabel("Tiempo: —")
         self.cache_label = QLabel("Caché: —")
+        self.metadata_label = QLabel("Proveedor: —")
         self.error_label = QLabel()
         self.error_label.setStyleSheet("color: #b42318;")
         self.error_label.setWordWrap(True)
@@ -47,6 +49,7 @@ class TranslatorPage(QWidget):
         buttons.addWidget(self.translate_button)
         buttons.addWidget(self.copy_button)
         buttons.addWidget(self.test_replace_button)
+        buttons.addWidget(self.comparison_button)
         buttons.addStretch()
 
         layout = QVBoxLayout(self)
@@ -54,11 +57,13 @@ class TranslatorPage(QWidget):
         layout.addLayout(buttons)
         layout.addWidget(self.timing_label)
         layout.addWidget(self.cache_label)
+        layout.addWidget(self.metadata_label)
         layout.addWidget(self.error_label)
 
         self.translate_button.clicked.connect(self._request_translation)
         self.copy_button.clicked.connect(self._request_copy)
         self.test_replace_button.clicked.connect(self._test_replacement)
+        self.comparison_button.clicked.connect(self._load_comparison_phrase)
 
     def _request_translation(self) -> None:
         text = self.original_edit.toPlainText()
@@ -87,6 +92,11 @@ class TranslatorPage(QWidget):
             "usa un editor como Bloc de notas.",
         )
 
+    def _load_comparison_phrase(self) -> None:
+        self.original_edit.setPlainText(
+            "El jugador remueve dos bloques de la parte frontal del auto."
+        )
+
     def set_busy(self, busy: bool) -> None:
         self.translate_button.setEnabled(not busy)
         self.translate_button.setText("Traduciendo…" if busy else "Traducir")
@@ -96,9 +106,16 @@ class TranslatorPage(QWidget):
         self.translation_edit.setPlainText(result.text)
         self.timing_label.setText(f"Tiempo: {result.elapsed_ms:.1f} ms")
         self.cache_label.setText(
-            "Caché: resultado reutilizado"
-            if result.from_cache
-            else "Caché: inferencia nueva"
+            "Origen: Caché DeepL" if result.from_cache else "Origen: DeepL API"
+        )
+        self.cache_label.setToolTip(
+            f"{result.characters_sent} caracteres enviados · "
+            f"Destino {result.target_language}"
+        )
+        self.metadata_label.setText(
+            f"Proveedor: {'Caché DeepL' if result.from_cache else 'DeepL API'} · "
+            f"Caracteres enviados: {result.characters_sent} · "
+            f"Destino: {result.target_language}"
         )
         self.copy_button.setEnabled(True)
         self.test_replace_button.setEnabled(True)

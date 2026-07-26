@@ -1,33 +1,31 @@
 # Pruebas manuales pendientes
 
-Estas pruebas dependen del escritorio Windows real y no se sustituyen de forma
-fiable con widgets offscreen o mocks.
-
-- [ ] Ejecutar `python app.py` y confirmar que la ventana permanece interactiva
-      durante la primera descarga/carga de MarianMT.
-- [ ] Traducir manualmente `Hola, ¿cómo estás?` y revisar texto y tiempo.
-- [ ] Abrir Bloc de notas, escribir texto, pulsar F8 y confirmar
-      Ctrl+A → Ctrl+C → traducción → Ctrl+V.
-- [ ] Mantener F8 presionado y confirmar que sólo ocurre una traducción.
-- [ ] Pulsar F7 sin cambiar de ventana y confirmar la restauración.
-- [ ] Cambiar a otra ventana antes de F7 y confirmar que la restauración se
-      cancela con una advertencia.
-- [ ] Intentar registrar un hotkey ya ocupado y confirmar el error y la
-      recuperación de los hotkeys anteriores.
-- [ ] Cerrar con “Minimizar a la bandeja” activo y confirmar que F8 sigue
-      disponible.
-- [ ] Desactivar “Minimizar a la bandeja”, cerrar y confirmar el cierre total.
-- [ ] Verificar el menú completo de bandeja.
-- [ ] Activar “Iniciar con Windows”, cerrar sesión y comprobar el inicio
-      minimizado; después desactivarlo.
-- [ ] Revisar `logs\marian-selection-translator.log` y confirmar que no contiene
-      textos completos.
-- [ ] Probar una aplicación elevada y documentar si Windows bloquea `SendInput`.
-- [ ] Probar un control de contraseña Win32 y confirmar que se rechaza F8.
-- [ ] Ejecutar el benchmark CPU.
-- [ ] Instalar PyTorch con el comando CUDA del selector oficial, confirmar
-      `torch.cuda.is_available()` y ejecutar el benchmark CUDA.
-- [ ] Probar restauración del portapapeles de texto con
-      `restore_clipboard_after_paste=true`.
-- [ ] Confirmar la limitación documentada con portapapeles que contenga imagen,
-      HTML u objetos OLE.
+- [ ] Iniciar sin `DEEPL_API_KEY` ni credencial y confirmar que abre DeepL.
+- [ ] Guardar una clave en Credential Manager y comprobar que sólo se muestran
+      sus últimos cuatro caracteres.
+- [ ] Cerrar y abrir la aplicación y confirmar que la credencial se recupera.
+- [ ] Probar conexión y actualizar cuota sin realizar una traducción.
+- [ ] Traducir manualmente la frase de comparación y revisar naturalidad.
+- [ ] Traducir la misma frase otra vez y confirmar “Caché DeepL” y cero
+      caracteres enviados.
+- [ ] Probar EN-US y EN-GB.
+- [ ] Probar las opciones de formalidad.
+- [ ] Abrir Bloc de notas, pulsar F8 y confirmar reemplazo.
+- [ ] Mantener F8 presionado y confirmar una sola traducción.
+- [ ] Pulsar F7 y confirmar restauración sin cambio en uso estimado.
+- [ ] Editar la traducción antes de F7 y confirmar que la restauración se niega.
+- [ ] Cambiar de ventana antes de F7 y confirmar la advertencia.
+- [ ] Desconectar Internet y confirmar que una coincidencia de caché funciona.
+- [ ] Desconectar Internet sin caché y confirmar que no pega ni pierde el
+      portapapeles anterior.
+- [ ] Simular o alcanzar cuota agotada y comprobar que F8 se bloquea, F7 sigue
+      disponible y Actualizar uso permanece activo.
+- [ ] Reemplazar y eliminar la clave desde la interfaz.
+- [ ] Definir `DEEPL_API_KEY` y comprobar su prioridad sobre keyring.
+- [ ] Revisar `logs\selection-translator-deepl.log` y confirmar que no contiene
+      API key, textos completos ni Authorization.
+- [ ] Activar/desactivar inicio con Windows.
+- [ ] Verificar bandeja, minimizar y cierre completo.
+- [ ] Construir el ejecutable con PyInstaller.
+- [ ] Probar el ejecutable en una instalación limpia de Windows 10 x64.
+- [ ] Probar el ejecutable en una instalación limpia de Windows 11 x64.

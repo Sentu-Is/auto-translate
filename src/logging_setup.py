@@ -7,7 +7,7 @@ from pathlib import Path
 
 def configure_logging(log_dir: Path, level: str, keep_days: int) -> Path:
     log_dir.mkdir(parents=True, exist_ok=True)
-    log_path = log_dir / "marian-selection-translator.log"
+    log_path = log_dir / "selection-translator-deepl.log"
     root = logging.getLogger()
     root.setLevel(getattr(logging, level.upper(), logging.INFO))
     root.handlers.clear()

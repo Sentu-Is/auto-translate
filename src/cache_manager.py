@@ -5,9 +5,9 @@ import json
 import threading
 import unicodedata
 from collections import OrderedDict
-from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+
+CACHE_KEY_SCHEMA_VERSION = 2
 
 
 def normalize_cache_text(text: str) -> str:
@@ -16,20 +16,24 @@ def normalize_cache_text(text: str) -> str:
     return " ".join(normalized.split())
 
 
-def build_cache_key(
+def build_deepl_cache_key(
     text: str,
     *,
-    model: str,
     source_language: str,
     target_language: str,
-    generation_options: Mapping[str, Any],
+    formality: str,
+    preserve_formatting: bool,
+    glossary_id: str | None,
 ) -> str:
     payload = {
+        "schema_version": CACHE_KEY_SCHEMA_VERSION,
         "text": normalize_cache_text(text),
-        "model": model,
-        "source_language": source_language,
-        "target_language": target_language,
-        "generation_options": dict(sorted(generation_options.items())),
+        "provider": "deepl",
+        "source_language": source_language.upper(),
+        "target_language": target_language.upper(),
+        "formality": formality.lower(),
+        "preserve_formatting": preserve_formatting,
+        "glossary_id": glossary_id,
     }
     canonical = json.dumps(
         payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
@@ -40,7 +44,7 @@ def build_cache_key(
 class CacheManager:
     """Thread-safe in-memory LRU cache with optional JSON persistence."""
 
-    FORMAT_VERSION = 1
+    FORMAT_VERSION = 2
 
     def __init__(
         self,

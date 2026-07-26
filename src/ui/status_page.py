@@ -13,18 +13,20 @@ class StatusPage(QWidget):
         self.labels: dict[str, QLabel] = {}
         form = QFormLayout()
         fields = (
-            ("model_status", "Estado del modelo"),
-            ("model", "Modelo"),
-            ("device", "Dispositivo utilizado"),
-            ("cuda", "CUDA disponible"),
+            ("provider", "Proveedor"),
+            ("connection", "Conexión"),
+            ("plan", "Plan aparente"),
+            ("source_language", "Idioma de origen"),
+            ("target_language", "Idioma de destino"),
+            ("last_latency", "Última latencia de DeepL"),
+            ("connection_checked", "Última comprobación"),
             ("hotkeys", "Estado de hotkeys"),
             ("copy_ms", "Último tiempo de copia"),
-            ("inference_ms", "Último tiempo de inferencia"),
+            ("inference_ms", "Último tiempo de traducción"),
             ("paste_ms", "Último tiempo de pegado"),
         )
         for key, title in fields:
             label = QLabel("—")
-            label.setTextInteractionFlags(label.textInteractionFlags())
             self.labels[key] = label
             form.addRow(f"{title}:", label)
         form.addRow("Configuración:", _path_label(paths["config"]))

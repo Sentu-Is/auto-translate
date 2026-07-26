@@ -1,14 +1,24 @@
 {
+  "schema_version": 2,
   "translation": {
-    "model": "Helsinki-NLP/opus-mt-es-en",
-    "source_language": "es",
-    "target_language": "en",
-    "device": "auto",
-    "max_input_characters": 2000,
-    "num_beams": 1,
+    "provider": "deepl",
+    "source_language": "ES",
+    "target_language": "EN-US",
+    "formality": "default",
+    "preserve_formatting": true,
     "use_cache": true,
     "persistent_cache": false,
-    "cache_max_entries": 512
+    "cache_max_entries": 512,
+    "request_timeout_seconds": 10,
+    "retry_attempts": 2
+  },
+  "deepl": {
+    "check_usage_on_startup": true,
+    "usage_refresh_minutes": 15,
+    "show_usage_warnings": true,
+    "warning_threshold_percent": 80,
+    "critical_threshold_percent": 95,
+    "glossary_id": null
   },
   "hotkeys": {
     "translate_selection": "F8",
@@ -37,9 +47,5 @@
     "level": "INFO",
     "keep_days": 7,
     "log_full_text_debug": false
-  },
-  "glossary": {
-    "enabled": true,
-    "path": "glossary.json"
   }
 }

@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from src.ui.credentials_page import CredentialsPage
 from src.ui.settings_page import SettingsPage
 from src.ui.status_page import StatusPage
 from src.ui.translator_page import TranslatorPage
@@ -24,7 +25,7 @@ class MainWindow(QMainWindow):
 
     def __init__(self, paths: dict[str, Path]) -> None:
         super().__init__()
-        self.setWindowTitle("Marian Selection Translator")
+        self.setWindowTitle("Selection Translator — DeepL")
         self.resize(920, 620)
         self.setMinimumSize(760, 500)
         self.minimize_to_tray = True
@@ -34,14 +35,17 @@ class MainWindow(QMainWindow):
         self.navigation.setFixedWidth(155)
         self.navigation.addItem(QListWidgetItem("Traductor"))
         self.navigation.addItem(QListWidgetItem("Configuración"))
+        self.navigation.addItem(QListWidgetItem("DeepL"))
         self.navigation.addItem(QListWidgetItem("Estado"))
 
         self.pages = QStackedWidget()
         self.translator_page = TranslatorPage()
         self.settings_page = SettingsPage()
+        self.credentials_page = CredentialsPage()
         self.status_page = StatusPage(paths)
         self.pages.addWidget(self.translator_page)
         self.pages.addWidget(self.settings_page)
+        self.pages.addWidget(self.credentials_page)
         self.pages.addWidget(self.status_page)
 
         central = QWidget()
@@ -53,7 +57,14 @@ class MainWindow(QMainWindow):
         self.navigation.setCurrentRow(0)
 
     def show_status_page(self) -> None:
+        self.navigation.setCurrentRow(3)
+        self._show_and_activate()
+
+    def show_credentials_page(self) -> None:
         self.navigation.setCurrentRow(2)
+        self._show_and_activate()
+
+    def _show_and_activate(self) -> None:
         self.showNormal()
         self.raise_()
         self.activateWindow()
